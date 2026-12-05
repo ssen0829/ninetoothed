@@ -50,8 +50,25 @@ class AutoTuner:
         self._candidate_timings = {key: {} for key in self._key_ids}
 
         self._best_func = {}
+        self._fast_best_func = {}
 
     def __call__(self, *args, **kwargs):
+        if not kwargs and self._validator is None:
+            try:
+                fast_key = tuple(
+                    (a.shape, a.stride(), a.dtype, a.device)
+                    if hasattr(a, "stride") and hasattr(a, "dtype")
+                    else a
+                    for a in args
+                )
+                best_func = self._fast_best_func.get(fast_key)
+                if best_func is not None:
+                    return best_func(*args)
+            except TypeError:
+                fast_key = None
+        else:
+            fast_key = None
+
         if self._validator is not None:
             self._validator(args, kwargs)
 
@@ -71,8 +88,13 @@ class AutoTuner:
                 best_func = self._funcs[best_timing_index]
                 result = best_func(*args, **kwargs)
                 self._best_func[arg_key] = best_func
+                if fast_key is not None:
+                    self._fast_best_func[fast_key] = best_func
 
                 return result
+
+            if fast_key is not None:
+                self._fast_best_func[fast_key] = best_func
 
         return best_func(*args, **kwargs)
 

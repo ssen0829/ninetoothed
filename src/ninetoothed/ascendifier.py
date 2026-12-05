@@ -2,6 +2,240 @@ import ast
 import importlib.util
 
 
+def _is_index_name(node):
+    return isinstance(node, ast.Name) and node.id == "index"
+
+
+def _is_positive_block(node):
+    if isinstance(node, ast.Name) and "BLOCK_SIZE" in node.id:
+        return True
+    return isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value > 0
+
+
+def _is_zero(node):
+    return isinstance(node, ast.Constant) and node.value == 0
+
+
+def _is_one(node):
+    return isinstance(node, ast.Constant) and node.value == 1
+
+
+def _same_ast(a, b):
+    return ast.dump(a, include_attributes=False) == ast.dump(b, include_attributes=False)
+
+
+class _Flat1DSimplifier(ast.NodeTransformer):
+    """Algebraic simplification for flat 1D masked kernels where index >= 0."""
+
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        # (index // B) * B + (index % B)  ->  index
+        if isinstance(node.op, ast.Add):
+            left, right = node.left, node.right
+            if (
+                isinstance(left, ast.BinOp)
+                and isinstance(left.op, ast.Mult)
+                and isinstance(left.left, ast.BinOp)
+                and isinstance(left.left.op, ast.FloorDiv)
+                and _is_index_name(left.left.left)
+                and _is_positive_block(left.left.right)
+                and _same_ast(left.left.right, left.right)
+                and isinstance(right, ast.BinOp)
+                and isinstance(right.op, ast.Mod)
+                and _is_index_name(right.left)
+                and _same_ast(left.left.right, right.right)
+            ):
+                return ast.Name(id="index", ctx=ast.Load())
+        # expr * 1 -> expr
+        if isinstance(node.op, ast.Mult) and _is_one(node.right):
+            return node.left
+        # Flatten and simplify BitAnd mask chains
+        if isinstance(node.op, ast.BitAnd):
+            terms = []
+
+            def collect(n):
+                if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitAnd):
+                    collect(n.left)
+                    collect(n.right)
+                else:
+                    terms.append(n)
+
+            collect(node)
+            # First pass: drop tautologies and deduplicate
+            seen = set()
+            filtered = []
+            index_lt_sizes = set()
+            for t in terms:
+                if self._is_tautology(t):
+                    continue
+                key = ast.unparse(t)
+                if key in seen:
+                    continue
+                seen.add(key)
+                filtered.append(t)
+                if (
+                    isinstance(t, ast.Compare)
+                    and len(t.ops) == 1
+                    and isinstance(t.ops[0], ast.Lt)
+                    and _is_index_name(t.left)
+                    and isinstance(t.comparators[0], ast.Name)
+                ):
+                    index_lt_sizes.add(t.comparators[0].id)
+
+            # Second pass: drop (index // B < ceil(size / B)) when (index < size) exists
+            if index_lt_sizes:
+                final = []
+                for t in filtered:
+                    if self._is_redundant_block_bound(t, index_lt_sizes):
+                        continue
+                    final.append(t)
+                filtered = final
+
+            if not filtered:
+                return ast.Constant(value=True)
+            res = filtered[0]
+            for t in filtered[1:]:
+                res = ast.BinOp(left=res, op=ast.BitAnd(), right=t)
+            return res
+        return node
+
+    @staticmethod
+    def _is_tautology(node):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            return False
+        op = node.ops[0]
+        left = node.left
+        right = node.comparators[0]
+        # index >= 0
+        if isinstance(op, ast.GtE) and _is_index_name(left) and _is_zero(right):
+            return True
+        # (index // B) >= 0  or  (index % B) >= 0
+        if (
+            isinstance(op, ast.GtE)
+            and _is_zero(right)
+            and isinstance(left, ast.BinOp)
+            and isinstance(left.op, (ast.FloorDiv, ast.Mod))
+            and _is_index_name(left.left)
+            and _is_positive_block(left.right)
+        ):
+            return True
+        # (index % B) < B
+        if (
+            isinstance(op, ast.Lt)
+            and isinstance(left, ast.BinOp)
+            and isinstance(left.op, ast.Mod)
+            and _is_index_name(left.left)
+            and _is_positive_block(left.right)
+            and _same_ast(left.right, right)
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_redundant_block_bound(node, index_lt_sizes):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            return False
+        if not isinstance(node.ops[0], ast.Lt):
+            return False
+        left = node.left
+        if not (
+            isinstance(left, ast.BinOp)
+            and isinstance(left.op, ast.FloorDiv)
+            and _is_index_name(left.left)
+            and _is_positive_block(left.right)
+        ):
+            return False
+        rhs_text = ast.unparse(node.comparators[0])
+        return any(size_name in rhs_text for size_name in index_lt_sizes)
+
+
+def _is_tl_load_call(node):
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "load"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in ("tl", "triton")
+    )
+
+
+def _has_tl_store(node):
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "store"
+        ):
+            return True
+    return False
+
+
+def _cse_loads_in_block(stmts):
+    """Hoist duplicate tl.load(...) calls within a straight-line basic block."""
+    # Split into segments separated by statements containing tl.store or control flow
+    new_stmts = []
+    seg = []
+
+    def flush_seg(segment):
+        if not segment:
+            return []
+        counts = {}
+        first_idx = {}
+        sample_node = {}
+        for idx, st in enumerate(segment):
+            for sub in ast.walk(st):
+                if _is_tl_load_call(sub):
+                    key = ast.unparse(sub)
+                    counts[key] = counts.get(key, 0) + 1
+                    if key not in first_idx:
+                        first_idx[key] = idx
+                        sample_node[key] = sub
+        hoist_keys = [k for k, c in counts.items() if c >= 2]
+        if not hoist_keys:
+            return segment
+        key_to_var = {k: f"_nt_ld_{i}" for i, k in enumerate(hoist_keys)}
+        insert_before = {}
+        for k in hoist_keys:
+            insert_before.setdefault(first_idx[k], []).append(k)
+
+        class _Replacer(ast.NodeTransformer):
+            def visit_Call(self, node):
+                if _is_tl_load_call(node):
+                    key = ast.unparse(node)
+                    if key in key_to_var:
+                        return ast.Name(id=key_to_var[key], ctx=ast.Load())
+                return self.generic_visit(node)
+
+        out = []
+        replacer = _Replacer()
+        for idx, st in enumerate(segment):
+            for k in insert_before.get(idx, ()):
+                out.append(
+                    ast.Assign(
+                        targets=[ast.Name(id=key_to_var[k], ctx=ast.Store())],
+                        value=ast.parse(k, mode="eval").body,
+                    )
+                )
+            out.append(replacer.visit(st))
+        return out
+
+    for st in stmts:
+        if isinstance(st, ast.If):
+            new_stmts.extend(flush_seg(seg))
+            seg = []
+            st.body = _cse_loads_in_block(st.body)
+            st.orelse = _cse_loads_in_block(st.orelse)
+            new_stmts.append(st)
+        elif isinstance(st, (ast.For, ast.While)) or _has_tl_store(st):
+            new_stmts.extend(flush_seg(seg))
+            seg = []
+            new_stmts.append(st)
+        else:
+            seg.append(st)
+    new_stmts.extend(flush_seg(seg))
+    return new_stmts
+
+
 class Ascendifier(ast.NodeTransformer):
     def __init__(self):
         super().__init__()
@@ -22,7 +256,61 @@ class Ascendifier(ast.NodeTransformer):
         flat_masked = ("offsets = tl.program_id(0) * BLOCK" in source
                        and "mask = offsets <" in source
                        and "tl.sum(" not in source and "tl.dot(" not in source)
+        if flat_masked:
+            tree = _Flat1DSimplifier().visit(tree)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name.endswith("_kernel"):
+                node.body = _cse_loads_in_block(node.body)
         for node in ast.walk(tree):
+            if (flat_masked and isinstance(node, ast.FunctionDef)
+                    and node.name.startswith("launch_")):
+                # Use a larger vector block on large 1D tensors for full Ascend HBM bandwidth.
+                size_param = next(
+                    (a.arg for a in node.args.args if "_size_0" in a.arg), None
+                )
+                ptr_param = node.args.args[0].arg if node.args.args else None
+                has_only_1d = size_param is not None and not any(
+                    "_size_1" in a.arg for a in node.args.args
+                )
+                is_simple_ew = (
+                    "tl.exp(" not in source
+                    and "tl.tanh(" not in source
+                    and "tl.sin(" not in source
+                    and "tl.cos(" not in source
+                    and "tl.log(" not in source
+                    and "tl.erf(" not in source
+                    and "tl.sigmoid(" not in source
+                    and "tl.rsqrt(" not in source
+                    and "tl.sqrt(" not in source
+                    and "tl.cast(" not in source
+                    and "tl.floor(" not in source
+                    and "tl.ceil(" not in source
+                    and "tl.rand(" not in source
+                    and "tl.randint(" not in source
+                    and "libdevice." not in source
+                )
+                if has_only_1d:
+                    for stmt in node.body:
+                        if (
+                            isinstance(stmt, ast.Assign)
+                            and len(stmt.targets) == 1
+                            and isinstance(stmt.targets[0], ast.Name)
+                            and stmt.targets[0].id == "block"
+                            and isinstance(stmt.value, ast.Constant)
+                            and stmt.value.value == 512
+                        ):
+                            if is_simple_ew and ptr_param is not None:
+                                expr = (
+                                    f"16384 if ({size_param} >= 262144 and {ptr_param}.element_size() <= 2) "
+                                    f"else (8192 if {size_param} >= 65536 else "
+                                    f"(4096 if {size_param} >= 32768 else 512))"
+                                )
+                            else:
+                                expr = (
+                                    f"8192 if {size_param} >= 65536 else "
+                                    f"(4096 if {size_param} >= 32768 else 512)"
+                                )
+                            stmt.value = ast.parse(expr, mode="eval").body
             if (flat_masked and isinstance(node, ast.Assign) and len(node.targets) == 1
                     and isinstance(node.targets[0], ast.Name)
                     and node.targets[0].id == "grid"

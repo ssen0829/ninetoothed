@@ -1735,7 +1735,10 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
     if op.opcode.startswith("reduce."):
         if ctx.block_program or ctx.vector_program or ctx.cooperative_reduction_program:
             return _emit_value(name, ctx)
-        return _emit_reduce_element(op, coords, ctx)
+        result = _emit_reduce_element(op, coords, ctx)
+        if not ctx.bindings and coords == _current_coords(_value_axes(name, ctx), ctx):
+            ctx.memo[name] = result
+        return result
 
     if op.opcode in {"linalg.dot", "linalg.matmul"}:
         return _emit_linalg_dot(op, ctx, coords=coords)

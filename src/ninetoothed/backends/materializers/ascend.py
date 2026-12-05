@@ -83,5 +83,19 @@ def _materialize_ascend(compilation: Any):
         )
     )
 
+    if (
+        kernel is not None
+        and os.environ.get("NINETOOTHED_FAST_DISPATCH", "1") == "1"
+    ):
+        from .fast_dispatch import AscendFastLaunch
+
+        wrapped = AscendFastLaunch(
+            wrapped,
+            module,
+            f"{artifact.kernel_name}_kernel",
+            kernel,
+            compilation,
+        )
+
     # 4. 返回包含模块与句柄的 Handle 对象.
     return Handle(compilation, kernel, wrapped, source_path)
