@@ -289,6 +289,11 @@ class Ascendifier(ast.NodeTransformer):
                     and "tl.randint(" not in source
                     and "libdevice." not in source
                 )
+                is_heavy_ub = (
+                    "tl.rand(" in source
+                    or "tl.randint(" in source
+                    or "libdevice." in source
+                )
                 if has_only_1d:
                     for stmt in node.body:
                         if (
@@ -305,6 +310,8 @@ class Ascendifier(ast.NodeTransformer):
                                     f"else (8192 if {size_param} >= 65536 else "
                                     f"(4096 if {size_param} >= 32768 else 512))"
                                 )
+                            elif is_heavy_ub:
+                                expr = f"4096 if {size_param} >= 32768 else 512"
                             else:
                                 expr = (
                                     f"8192 if {size_param} >= 65536 else "
