@@ -258,6 +258,43 @@ class Ascendifier(ast.NodeTransformer):
                        and "tl.sum(" not in source and "tl.dot(" not in source)
         if flat_masked:
             tree = _Flat1DSimplifier().visit(tree)
+            import copy
+            for node in tree.body:
+                if (
+                    isinstance(node, ast.FunctionDef)
+                    and node.name.endswith("_kernel")
+                    and not any(isinstance(st, ast.If) for st in node.body)
+                ):
+                    stride_args = [
+                        a.arg for a in node.args.args if a.arg.endswith("_stride_0")
+                    ]
+                    has_higher = any(
+                        a.arg.endswith("_stride_1") for a in node.args.args
+                    )
+                    if stride_args and not has_higher and len(node.body) > 3:
+                        # Specialize contiguous stride_0 == 1 fast path for 1D kernels
+                        # (e.g. kernels with Tensor(0) scalars that skipped emitter specialization).
+                        stride_set = set(stride_args)
+                        prefix = node.body[:3]
+                        tail = node.body[3:]
+
+                        class _UnitStride(ast.NodeTransformer):
+                            def visit_BinOp(self, n):
+                                n = self.generic_visit(n)
+                                if (
+                                    isinstance(n.op, ast.Mult)
+                                    and isinstance(n.right, ast.Name)
+                                    and n.right.id in stride_set
+                                ):
+                                    return n.left
+                                return n
+
+                        fast_tail = [_UnitStride().visit(copy.deepcopy(st)) for st in tail]
+                        cond = ast.parse(
+                            " and ".join(f"{s} == 1" for s in stride_args),
+                            mode="eval",
+                        ).body
+                        node.body = prefix + [ast.If(test=cond, body=fast_tail, orelse=tail)]
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name.endswith("_kernel"):
                 node.body = _cse_loads_in_block(node.body)
